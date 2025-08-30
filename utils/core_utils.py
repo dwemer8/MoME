@@ -7,6 +7,7 @@ import torch
 from dataset.dataset_generic import save_splits
 from utils.utils import get_optim, get_split_loader
 
+from tqdm import tqdm
 
 class EarlyStopping:
     """Early stops the training if validation loss doesn't improve after a given patience."""
@@ -86,7 +87,7 @@ class Monitor_CIndex:
 
 
 
-def train(datasets: tuple, cur: int, args: Namespace):
+def train(datasets: tuple, cur: int, args: Namespace, neptune_run=None):
     """   
         train for a single fold
     """
@@ -103,11 +104,18 @@ def train(datasets: tuple, cur: int, args: Namespace):
         writer = None
 
     print('\nInit train/val/test splits...', end=' ')
-    train_split, val_split = datasets
-    save_splits(datasets, ['train', 'val'], os.path.join(args.results_dir, 'splits_{}.csv'.format(cur)))
+    if args.test:
+        train_split, val_split, test_split = datasets
+        split_labels = ['train', 'val', 'test']
+    else:
+        train_split, val_split = datasets
+        split_labels = ["train", "val"]
+    save_splits(datasets, split_labels, os.path.join(args.results_dir, 'splits_{}.csv'.format(cur)))
     print('Done!')
     print("Training on {} samples".format(len(train_split)))
     print("Validating on {} samples".format(len(val_split)))
+    if args.test:
+        print("Testing on {} samples".format(len(test_split)))
 
     print('\nInit loss function...', end=' ')
     if args.task_type == 'survival':
@@ -189,6 +197,8 @@ def train(datasets: tuple, cur: int, args: Namespace):
     train_loader = get_split_loader(train_split, training=True, testing = False, 
         weighted = args.weighted_sample, mode=args.mode, batch_size=args.batch_size)
     val_loader = get_split_loader(val_split,  testing = False, mode=args.mode, batch_size=args.batch_size)
+    if args.test:
+        test_loader = get_split_loader(test_split, testing = False, mode=args.mode, batch_size=args.batch_size)
     print('Done!')
 
     print('\nSetup EarlyStopping...', end=' ')
@@ -205,25 +215,65 @@ def train(datasets: tuple, cur: int, args: Namespace):
     max_c_index = 0.
     epoch_max_c_index = 0
     best_val_dict = {}
+    best_pycox_metrics = {}
+    best_pycox_metrics_test = {}
+    best_test_c_index = 0
 
     print("running with {} {}".format(args.model_type, args.mode))
-    for epoch in range(args.start_epoch,args.max_epochs):
+    for epoch in tqdm(range(args.start_epoch,args.max_epochs)):
         if args.mode == 'coattn':
             if args.model_type == 'mcat':
+                if args.test:
+                    raise NotImplementedError
+                
                 from trainer.coattn_trainer import train_loop_survival_coattn, validate_survival_coattn
                 train_loop_survival_coattn(epoch, model, train_loader, optimizer, args.n_classes, writer, loss_fn, reg_fn, args.lambda_reg, args.gc, args)
                 val_latest, c_index_val, stop = validate_survival_coattn(cur, epoch, model, val_loader, args.n_classes, early_stopping, monitor_cindex, writer, loss_fn, reg_fn, args.lambda_reg, args.results_dir, args)
+                val_losses = {}
+                train_results = {}
+            
             elif args.model_type == 'mome' or args.model_type == 'motcat':
                 from trainer.mb_trainer import train_loop_survival_coattn_mb, validate_survival_coattn_mb
-                train_loop_survival_coattn_mb(epoch, args.bs_micro, model, train_loader, optimizer, args.n_classes, writer, loss_fn, reg_fn, args.lambda_reg, args.gc, args)
-                val_latest, c_index_val, stop = validate_survival_coattn_mb(cur, epoch, args.bs_micro, model, val_loader, args.n_classes, early_stopping, monitor_cindex, writer, loss_fn, reg_fn, args.lambda_reg, args.results_dir, args)
+                train_results = train_loop_survival_coattn_mb(epoch, args.bs_micro, model, train_loader, optimizer, args.n_classes, writer, loss_fn, reg_fn, args.lambda_reg, args.gc, args)
+                val_latest, c_index_val, stop, val_losses = validate_survival_coattn_mb(cur, epoch, args.bs_micro, model, val_loader, args.n_classes, early_stopping, monitor_cindex, writer, loss_fn, reg_fn, args.lambda_reg, args.results_dir, args)
+                if args.test:
+                    test_latest, c_index_test, stop, test_losses = validate_survival_coattn_mb(cur, epoch, args.bs_micro, model, test_loader, args.n_classes, early_stopping=None, monitor_cindex=None, writer=writer, loss_fn=loss_fn, reg_fn=reg_fn, lambda_reg=args.lambda_reg, results_dir=args.results_dir, args=args, mode="test")
+            
             else:
                 raise NotImplementedError
         else:
+            if args.test:
+                raise NotImplementedError
+            
             from trainer.mil_trainer import train_loop_survival, validate_survival
             train_loop_survival(epoch, model, train_loader, optimizer, args.n_classes, writer, loss_fn, reg_fn, args.lambda_reg, args.gc, args)
             val_latest, c_index_val, stop = validate_survival(cur, epoch, model, val_loader, args.n_classes, early_stopping, monitor_cindex, writer, loss_fn, reg_fn, args.lambda_reg, args.results_dir, args)
-        
+            
+            val_losses = {}
+            train_results = {}
+
+        #wandb logging
+        if args.wandb or neptune_run:
+            fold_results = {
+                "train": train_results,
+                "val": {
+                    **val_losses,
+                    "c_index": c_index_val
+                },
+                "test": {
+                    **test_losses,
+                    "c_index": c_index_test
+                } if args.test else None,
+                "epoch": epoch
+            }
+            if args.wandb:
+                import wandb
+                wandb.log({f"fold_{cur}": fold_results})
+
+            if neptune_run is not None:
+                neptune_run[f"fold_{cur}"] = fold_results
+
+
         if c_index_val > max_c_index:
             max_c_index = c_index_val
             epoch_max_c_index = epoch
@@ -235,14 +285,26 @@ def train(datasets: tuple, cur: int, args: Namespace):
             torch.save(model.state_dict(), os.path.join(
                 args.results_dir, save_name+".pt".format(cur)))
             best_val_dict = val_latest
-        
+            best_pycox_metrics = val_losses.get("pycox", {})
+            best_test_c_index = c_index_test if args.test else None
+            best_pycox_metrics_test = test_losses.get("pycox", {}) if args.test else None
 
     if args.log_data:
         writer.close()
-    print_results = {'result': (max_c_index, epoch_max_c_index)}
+
     print("================= summary of fold {} ====================".format(cur))
     print("result: {:.4f}".format(max_c_index))
     with open(os.path.join(args.writer_dir, 'log.txt'), 'a') as f:
         f.write('result: {:.4f}, epoch: {}\n'.format(max_c_index, epoch_max_c_index))
 
-    return best_val_dict, print_results
+    return best_val_dict, {
+        "val": {
+            "max_c_index": max_c_index,
+            "best_epoch": epoch_max_c_index,
+            "pycox": best_pycox_metrics
+        },
+        "test": {
+            "pycox": best_pycox_metrics_test,
+            "c_index": best_test_c_index
+        }
+    }

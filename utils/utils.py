@@ -317,9 +317,9 @@ def get_custom_exp_code(args):
     param_code = ''
 
     ### Model Type
-    if args.model_type == 'max_net':
+    if args.model_type in ['max_net', 'snn']:
       param_code += 'SNN'
-    if args.model_type == 'amil':
+    elif args.model_type == 'amil':
       param_code += 'AMIL'
     elif args.model_type == 'deepset':
       param_code += 'DS'
@@ -370,6 +370,9 @@ def get_custom_exp_code(args):
 
     if args.n_bottlenecks:
         param_code += '_n_bottleneck' + str(args.n_bottlenecks)
+
+    if args.n_classes:
+        param_code += '_n_classes' + str(args.n_classes)
 
     args.exp_code = exp_code + "_" + param_code
     args.param_code = param_code

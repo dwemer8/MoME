@@ -20,7 +20,7 @@ def train_loop_survival(epoch, model, loader, optimizer, n_classes, writer=None,
         label = label.to(device)
         c = c.to(device)
 
-        hazards, S, Y_hat = model(x_path=data_WSI, x_omic=data_omic) # return hazards, S, Y_hat, A_raw, results_dict
+        hazards, S, Y_hat, A_raw, results_dict = model(x_path=data_WSI, x_omic=data_omic) # return hazards, S, Y_hat, A_raw, results_dict
         
         loss = loss_fn(hazards=hazards, S=S, Y=label, c=c)
         loss_value = loss.item()
@@ -79,7 +79,7 @@ def validate_survival(cur, epoch, model, loader, n_classes, early_stopping=None,
         c = c.to(device)
         slide_id = slide_ids.iloc[batch_idx]
         with torch.no_grad():
-            hazards, S, Y_hat = model(x_path=data_WSI, x_omic=data_omic) # return hazards, S, Y_hat, A_raw, results_dict
+            hazards, S, Y_hat, A_raw, results_dict = model(x_path=data_WSI, x_omic=data_omic) # return hazards, S, Y_hat, A_raw, results_dict
 
         loss = loss_fn(hazards=hazards, S=S, Y=label, c=c, alpha=0)
         loss_value = loss.item()

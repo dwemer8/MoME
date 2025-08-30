@@ -18,9 +18,9 @@ from utils.utils import generate_split, nth
 
 
 class Generic_WSI_Survival_Dataset(Dataset):
-    def __init__(self, csv_path = 'dataset_csv/ccrcc_clean.csv', mode = 'omic', apply_sig = False, 
+    def __init__(self, data_dir, csv_path = 'dataset_csv/ccrcc_clean.csv', mode = 'omic', apply_sig = False, 
         shuffle = False, seed = 7, print_info = True, n_bins = 4, ignore=[],
-        patient_strat=False, label_col = None, filter_dict = {}, eps=1e-6):
+        patient_strat=False, label_col = None, filter_dict = {}, eps=1e-6, ):
         r"""
         Generic_WSI_Survival_Dataset 
 
@@ -37,7 +37,7 @@ class Generic_WSI_Survival_Dataset(Dataset):
         self.print_info = print_info
         self.patient_strat = patient_strat
         self.train_ids, self.val_ids, self.test_ids  = (None, None, None)
-        self.data_dir = None
+        self.data_dir = data_dir
 
         if shuffle:
             np.random.seed(seed)
@@ -45,14 +45,26 @@ class Generic_WSI_Survival_Dataset(Dataset):
 
 
         slide_data = pd.read_csv(csv_path, low_memory=False)
+        
+        # clean non-existing cases
+        features_ids = pd.DataFrame({"feature_id": os.listdir(os.path.join(self.data_dir, "pt_files"))})
+        features_ids["feature_exists"] = 1
+        features_ids["slide_id"] = features_ids["feature_id"].apply(lambda x: os.path.splitext(x)[0] + ".svs")
+        slide_data = slide_data.merge(features_ids, on="slide_id", how="left")
+        if len(slide_data[slide_data["feature_exists"] == 0]) > 0:
+            print("WARNING: FEATURES FOR FOLLOWING SLIDES ARE MISSING, SO THEY WILL BE DROPPED:")
+            print(slide_data[slide_data["feature_exists"] == 0][["case_id", "slide_id"]])
+        slide_data = slide_data[slide_data["feature_exists"] == 1]
+        slide_data.drop(columns=["feature_exists", "feature_id"], inplace=True)
+        
         ### new
-        missing_slides_ls = ['TCGA-A7-A6VX-01Z-00-DX2.9EE94B59-6A2C-4507-AA4F-DC6402F2B74F.svs',
-                             'TCGA-A7-A0CD-01Z-00-DX2.609CED8D-5947-4753-A75B-73A8343B47EC.svs',
-                             'TCGA-HT-7483-01Z-00-DX1.7241DF0C-1881-4366-8DD9-11BF8BDD6FBF.svs',
-                             'TCGA-06-0882-01Z-00-DX2.7ad706e3-002e-4e29-88a9-18953ba422bf.svs',
-                             'TCGA-G2-A2EJ-01Z-00-DX1.BBADB2AF-BF32-4678-A54B-F82CA11DC715.svs',
-                             'TCGA-AN-A0XW-01Z-00-DX1.811E11E7-FA67-46BB-9BC6-1FD0106B789D.svs',]
-        slide_data.drop(slide_data[slide_data['slide_id'].isin(missing_slides_ls)].index, inplace=True)
+        # missing_slides_ls = ['TCGA-A7-A6VX-01Z-00-DX2.9EE94B59-6A2C-4507-AA4F-DC6402F2B74F.svs',
+        #                      'TCGA-A7-A0CD-01Z-00-DX2.609CED8D-5947-4753-A75B-73A8343B47EC.svs',
+        #                      'TCGA-HT-7483-01Z-00-DX1.7241DF0C-1881-4366-8DD9-11BF8BDD6FBF.svs',
+        #                      'TCGA-06-0882-01Z-00-DX2.7ad706e3-002e-4e29-88a9-18953ba422bf.svs',
+        #                      'TCGA-G2-A2EJ-01Z-00-DX1.BBADB2AF-BF32-4678-A54B-F82CA11DC715.svs',
+        #                      'TCGA-AN-A0XW-01Z-00-DX1.811E11E7-FA67-46BB-9BC6-1FD0106B789D.svs',]
+        # slide_data.drop(slide_data[slide_data['slide_id'].isin(missing_slides_ls)].index, inplace=True)
 
         #slide_data = slide_data.drop(['Unnamed: 0'], axis=1)
         if 'case_id' not in slide_data:
@@ -183,9 +195,21 @@ class Generic_WSI_Survival_Dataset(Dataset):
             print('Slide-LVL; Number of samples registered in class %d: %d' % (i, self.slide_cls_ids[i].shape[0]))
 
 
-    def get_split_from_df(self, all_splits: dict, split_key: str='train', scaler=None):
-        split = all_splits[split_key]
-        split = split.dropna().reset_index(drop=True)
+    def get_split_from_df(self, all_splits: dict, split_key: str='train', scaler=None, max_samples: int=None, fold: int=None):
+        if fold is not None:
+            if split_key == "train":
+                split = all_splits[(all_splits['group'] == 'train') & (all_splits['splits'] != fold)]
+            elif split_key == "val":
+                split = all_splits[(all_splits['group'] == 'train') & (all_splits['splits'] == fold)]
+            elif split_key == "test":
+                split = all_splits[(all_splits['group'] == 'test')]
+            else:
+                raise NotImplementedError(f"Wrong split_key {split_key}, choose from ['train', 'val', 'test']")
+            split = split["case_id"].dropna().reset_index(drop=True).iloc[:max_samples]
+        
+        else:
+            split = all_splits[split_key].iloc[:max_samples]
+            split = split.dropna().reset_index(drop=True)
 
         if len(split) > 0:
             mask = self.slide_data['slide_id'].isin(split.tolist())
@@ -199,24 +223,30 @@ class Generic_WSI_Survival_Dataset(Dataset):
         return split
 
 
-    def return_splits(self, from_id: bool=True, csv_path: str=None):
+    def return_splits(self, from_id: bool=True, csv_path: str=None, max_samples: int=None, fold: int=None):
         if from_id:
             raise NotImplementedError
         else:
             assert csv_path 
             all_splits = pd.read_csv(csv_path)
-            train_split = self.get_split_from_df(all_splits=all_splits, split_key='train')
-            val_split = self.get_split_from_df(all_splits=all_splits, split_key='val')
-            test_split = None #self.get_split_from_df(all_splits=all_splits, split_key='test')
+            train_split = self.get_split_from_df(all_splits=all_splits, split_key='train', max_samples=max_samples, fold=fold)
+            val_split = self.get_split_from_df(all_splits=all_splits, split_key='val', max_samples=max_samples, fold=fold)
+            if fold is not None:
+                test_split = self.get_split_from_df(all_splits=all_splits, split_key='test', max_samples=max_samples, fold=fold)
 
             ### --> Normalizing Data
             print("****** Normalizing Data ******")
             scalers = train_split.get_scaler()
             train_split.apply_scaler(scalers=scalers)
             val_split.apply_scaler(scalers=scalers)
-            #test_split.apply_scaler(scalers=scalers)
+            if fold is not None:
+                test_split.apply_scaler(scalers=scalers)
             ### <--
-        return train_split, val_split#, test_split
+        
+        if fold is not None:
+            return train_split, val_split, test_split
+        else:
+            return train_split, val_split
 
 
     def get_list(self, ids):
@@ -234,8 +264,7 @@ class Generic_WSI_Survival_Dataset(Dataset):
 
 class Generic_MIL_Survival_Dataset(Generic_WSI_Survival_Dataset):
     def __init__(self, data_dir, mode: str='omic', **kwargs):
-        super(Generic_MIL_Survival_Dataset, self).__init__(**kwargs)
-        self.data_dir = data_dir
+        super(Generic_MIL_Survival_Dataset, self).__init__(data_dir, **kwargs)
         self.mode = mode
         self.use_h5 = False
 

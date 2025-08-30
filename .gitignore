@@ -1,2 +1,8 @@
 **/__pycache__/
 results/
+neptune_token.txt
+notebooks/
+wandb/
+.venv/
+dataset_csv/
+datasets_csv_sig/

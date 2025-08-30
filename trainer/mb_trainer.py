@@ -8,6 +8,27 @@ from timeit import default_timer as timer
 
 torch.set_num_threads(2)
 
+from pycox.evaluation import EvalSurv
+import pandas as pd
+
+def compute_survival_metrics(hazards: np.array, time: np.array, event: np.array):
+    """
+    Compute the survival metrics with the PyCox package.
+    hazard = outputs.sigmoid()
+    """
+    survival = np.exp(np.cumsum(np.log(1 - hazards + 1e-7), 1))
+    survival =pd.DataFrame(survival.transpose())
+    # TODO check why we use inteprolation here! 
+    #survival = interpolate_dataframe(pd.DataFrame(survival.transpose(), cuts))
+    evaluator = EvalSurv(
+        survival, time, event, censor_surv="km"
+    )
+    c_index = evaluator.concordance_td()
+    ibs = evaluator.integrated_brier_score(np.linspace(0, time.max()))
+    inbll = evaluator.integrated_nbll(np.linspace(0, time.max()))
+    cs_score = (c_index + (1 - ibs)) / 2
+    return {"c_index": c_index, "ibs": ibs, "inbll": inbll,"cs_score": cs_score}
+
 def train_loop_survival_coattn_mb(epoch, bs_micro, model, loader, optimizer, n_classes, writer=None, loss_fn=None, reg_fn=None, lambda_reg=0., gc=32, args=None):
     model.train()
     train_loss_surv, train_loss = 0., 0.
@@ -16,6 +37,7 @@ def train_loop_survival_coattn_mb(epoch, bs_micro, model, loader, optimizer, n_c
     all_risk_scores = np.zeros((len(loader)))
     all_censorships = np.zeros((len(loader)))
     all_event_times = np.zeros((len(loader)))
+    all_hazards = np.zeros((len(loader), n_classes))
     for batch_idx, (data_WSI, data_omic1, data_omic2, data_omic3, data_omic4, data_omic5, data_omic6, label, event_time, c) in enumerate(loader):
 
         data_omic1 = data_omic1.type(torch.FloatTensor).cuda()
@@ -32,6 +54,7 @@ def train_loop_survival_coattn_mb(epoch, bs_micro, model, loader, optimizer, n_c
         cnt = 0
         
         index_chunk_list = split_chunk_list(data_WSI, bs_micro)
+        batch_hazards = []
         for tindex in index_chunk_list:
             wsi_mb = torch.index_select(data_WSI, dim=0, index=torch.LongTensor(tindex).to(data_WSI.device)).cuda()
             hazards, S, Y_hat, A  = model(x_path=wsi_mb, x_omic1=data_omic1, x_omic2=data_omic2, x_omic3=data_omic3, x_omic4=data_omic4, x_omic5=data_omic5, x_omic6=data_omic6)
@@ -44,6 +67,8 @@ def train_loop_survival_coattn_mb(epoch, bs_micro, model, loader, optimizer, n_c
             loss += loss_micro
             all_risk += -torch.sum(S, dim=1).detach().cpu().numpy().item()
             cnt+=1
+            batch_hazards.append(hazards)
+        batch_hazards = torch.cat(batch_hazards, dim=0).mean(dim=0)
             
         loss = loss / cnt
         loss_value = loss.item()
@@ -57,7 +82,7 @@ def train_loop_survival_coattn_mb(epoch, bs_micro, model, loader, optimizer, n_c
         all_risk_scores[batch_idx] = risk
         all_censorships[batch_idx] = c.item()
         all_event_times[batch_idx] = event_time
-        
+        all_hazards[batch_idx] = batch_hazards.detach().cpu().numpy()
         
         train_loss_surv += loss_value
         train_loss += loss_value + loss_reg
@@ -80,9 +105,12 @@ def train_loop_survival_coattn_mb(epoch, bs_micro, model, loader, optimizer, n_c
     train_loss_surv /= len(loader)
     train_loss /= len(loader)
     c_index_train = concordance_index_censored((1-all_censorships).astype(bool), all_event_times, all_risk_scores, tied_tol=1e-08)[0]
+    pycox_metrics = compute_survival_metrics(all_hazards, all_event_times, (1-all_censorships).astype(int))
+
     train_epoch_str = 'Epoch: {}, train_loss_surv: {:.4f}, train_loss: {:.4f}, train_c_index: {:.4f}'.format(
         epoch, train_loss_surv, train_loss, c_index_train)
     print(train_epoch_str)
+    print("train", pycox_metrics)
     with open(os.path.join(args.writer_dir, 'log.txt'), 'a') as f:
         f.write(train_epoch_str+'\n')
     f.close()
@@ -92,12 +120,15 @@ def train_loop_survival_coattn_mb(epoch, bs_micro, model, loader, optimizer, n_c
         writer.add_scalar('train/loss', train_loss, epoch)
         writer.add_scalar('train/c_index', c_index_train, epoch)
 
-def validate_survival_coattn_mb(cur, epoch, bs_micro, model, loader, n_classes, early_stopping=None, monitor_cindex=None, writer=None, loss_fn=None, reg_fn=None, lambda_reg=0., results_dir=None, args=None):
+    return {"loss": train_loss, "loss_surv": train_loss_surv, "c_index": c_index_train, "pycox": pycox_metrics}
+
+def validate_survival_coattn_mb(cur, epoch, bs_micro, model, loader, n_classes, early_stopping=None, monitor_cindex=None, writer=None, loss_fn=None, reg_fn=None, lambda_reg=0., results_dir=None, args=None, mode="val"):
     model.eval()
     val_loss_surv, val_loss = 0., 0.
     all_risk_scores = np.zeros((len(loader)))
     all_censorships = np.zeros((len(loader)))
     all_event_times = np.zeros((len(loader)))
+    all_hazards = np.zeros((len(loader), n_classes))
     
     slide_ids = loader.dataset.slide_data['slide_id']
     patient_results = {}
@@ -118,6 +149,7 @@ def validate_survival_coattn_mb(cur, epoch, bs_micro, model, loader, n_classes, 
         cnt = 0
         with torch.no_grad():
             index_chunk_list = split_chunk_list(data_WSI, bs_micro)
+            batch_hazards = []
             for tindex in index_chunk_list:
                 wsi_mb = torch.index_select(data_WSI, dim=0, index=torch.LongTensor(tindex).to(data_WSI.device)).cuda()
                 hazards, S, Y_hat, A = model(x_path=wsi_mb, x_omic1=data_omic1, x_omic2=data_omic2, x_omic3=data_omic3, x_omic4=data_omic4, x_omic5=data_omic5, x_omic6=data_omic6)
@@ -126,6 +158,8 @@ def validate_survival_coattn_mb(cur, epoch, bs_micro, model, loader, n_classes, 
                 loss += loss_micro
                 all_risk += -torch.sum(S, dim=1).detach().cpu().numpy().item()
                 cnt+=1
+                batch_hazards.append(hazards)
+            batch_hazards = torch.cat(batch_hazards, dim=0).mean(dim=0)
 
         loss = loss / cnt
         loss_value = loss.item()
@@ -138,6 +172,8 @@ def validate_survival_coattn_mb(cur, epoch, bs_micro, model, loader, n_classes, 
         all_risk_scores[batch_idx] = risk
         all_censorships[batch_idx] = c.cpu().numpy()
         all_event_times[batch_idx] = event_time
+        all_hazards[batch_idx] = batch_hazards.detach().cpu().numpy()
+
         patient_results.update({slide_id: {'slide_id': np.array(slide_id), 'risk': risk, 'disc_label': label.item(), 'survival': event_time.item(), 'censorship': c.item()}})
         val_loss_surv += loss_value
         val_loss += loss_value + loss_reg
@@ -146,14 +182,17 @@ def validate_survival_coattn_mb(cur, epoch, bs_micro, model, loader, n_classes, 
     val_loss_surv /= len(loader)
     val_loss /= len(loader)
     c_index = concordance_index_censored((1-all_censorships).astype(bool), all_event_times, all_risk_scores, tied_tol=1e-08)[0]
-    val_epoch_str = "val c-index: {:.4f}".format(c_index)
+    pycox_metrics = compute_survival_metrics(all_hazards, all_event_times, (1-all_censorships).astype(int))
+
+    val_epoch_str = f"{mode} c-index: {c_index:.4f}"
     with open(os.path.join(args.writer_dir, 'log.txt'), 'a') as f:
         f.write(val_epoch_str+'\n')
     print(val_epoch_str)
+    print(mode, pycox_metrics)
     if writer:
-        writer.add_scalar('val/loss_surv', val_loss_surv, epoch)
-        writer.add_scalar('val/loss', val_loss, epoch)
-        writer.add_scalar('val/c-index', c_index, epoch)
+        writer.add_scalar(f'{mode}/loss_surv', val_loss_surv, epoch)
+        writer.add_scalar(f'{mode}/loss', val_loss, epoch)
+        writer.add_scalar(f'{mode}/c-index', c_index, epoch)
 
     if early_stopping:
         assert results_dir
@@ -163,7 +202,7 @@ def validate_survival_coattn_mb(cur, epoch, bs_micro, model, loader, n_classes, 
             print("Early stopping")
             return patient_results, c_index, True
 
-    return patient_results, c_index, False
+    return patient_results, c_index, False, {"loss": val_loss, "loss_surv": val_loss_surv, "pycox": pycox_metrics}
 
 
 

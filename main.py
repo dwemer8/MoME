@@ -1,8 +1,13 @@
 from __future__ import print_function
+
+from ast import Not
+import warnings
+warnings.simplefilter(action='ignore', category=FutureWarning)
 import argparse
 import os
 import random
 import sys
+from tqdm import tqdm
 
 from timeit import default_timer as timer
 import numpy as np
@@ -15,7 +20,6 @@ from utils.utils import get_custom_exp_code
 
 # PyTorch Imports
 import torch
-
 
 ### Training settings
 parser = argparse.ArgumentParser(
@@ -36,6 +40,10 @@ parser.add_argument('--results_dir',     type=str, default='./results',
                     help='Results directory (Default: ./results)')
 parser.add_argument('--which_splits',    type=str, default='5foldcv',
                     help='Which splits folder to use in ./splits/ (Default: ./splits/5foldcv')
+parser.add_argument('--splits_file_name',    type=str, default='splits',
+                    help='Splits file name')
+parser.add_argument('--single_splits_file',        action='store_true',
+                    default=False, help='is all splits in one file or not')
 parser.add_argument('--split_dir',       type=str, default='tcga_blca',
                     help='Which cancer type within ./splits/<which_splits> to use for training. Used synonymously for "task" (Default: tcga_blca)')
 parser.add_argument('--log_data',        action='store_true', 
@@ -48,8 +56,12 @@ parser.add_argument('--path_load_model', type=str,
                     default='/path/to/load', help='path of ckpt for loading')
 parser.add_argument('--start_epoch',              type=int,
                     default=0, help='start_epoch.')
+parser.add_argument('--max_samples',              type=int,
+                    default=None, help='Max samples to be taken to datasets (Default: None, all samples)')
 
 ### Model Parameters.
+parser.add_argument('--n_classes',       type=int, default=20,
+                    help='Number of time intevals')
 parser.add_argument('--model_type',      type=str, choices=['snn', 'amil', 'mcat', 'motcat', 'mome'], 
                     default='motcat', help='Type of model (Default: motcat)')
 parser.add_argument('--mode',            type=str, choices=['omic', 'path', 'pathomic', 'cluster', 'coattn'],
@@ -92,7 +104,7 @@ parser.add_argument('--reg_type',        type=str, choices=['None', 'omic', 'pat
                     default='None', help='Which network submodules to apply L1-Regularization (default: None)')
 parser.add_argument('--lambda_reg',      type=float, default=1e-4,
                     help='L1-Regularization Strength (Default 1e-4)')
-parser.add_argument('--weighted_sample', action='store_true',
+parser.add_argument('--weighted_sample', action='store_false',
                     default=True, help='Enable weighted sampling')
 parser.add_argument('--early_stopping',  action='store_true',
                     default=False, help='Enable early stopping')
@@ -103,8 +115,25 @@ parser.add_argument('--bs_micro',      type=int, default=4096,
 parser.add_argument('--n_bottlenecks', 			 type=int, default=2,
                     help='number of bottleneck features (Default: 2)')
 
+### WandB logging
+parser.add_argument('--wandb', action='store_true', default=False,
+                    help='Enable wandb logging')
+parser.add_argument('--wandb_project', type=str, default='MoME',
+                    help='Wandb project name (Default: MoME)')
+parser.add_argument('--wandb_entity', type=str, default='your_entity',
+                    help='Wandb entity name (Default: your_entity)')
+
+### Neptune logging
+parser.add_argument('--neptune', action='store_true', default=False,
+                    help='Enable neptune logging')
+parser.add_argument('--neptune_workspace', type=str, default="your_workspace",
+                    help='Neptune workspace name (Default: your_workspace)')
+parser.add_argument('--neptune_project', type=str, default='MoME',
+                    help='Neptune project name (Default: MoME)')
+
 args = parser.parse_args()
 device=torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print("DEVICE:", device)
 
 args = get_custom_exp_code(args)
 args.task = '_'.join(args.split_dir.split('_')[:2]) + '_survival'
@@ -149,7 +178,7 @@ settings = {'data_root_dir': args.data_root_dir,
 
 print('\nLoad Dataset')
 if 'survival' in args.task:
-    args.n_classes = 4
+    # args.n_classes = 4
     combined_study = '_'.join(args.task.split('_')[:2])
 
     if combined_study in ['tcga_blca', 'tcga_brca','tcga_gbmlgg', 'tcga_ucec', 'tcga_luad']:
@@ -164,7 +193,7 @@ if 'survival' in args.task:
                                            seed=args.seed,
                                            print_info=True,
                                            patient_strat=False,
-                                           n_bins=4,
+                                           n_bins=args.n_classes,
                                            label_col='survival_months',
                                            ignore=[])
 else:
@@ -210,6 +239,43 @@ for key, val in settings.items():
     print("{}:  {}".format(key, val))
 
 def main(args):
+    if args.wandb or args.neptune:
+        config = {
+            "model_type": args.model_type,
+            "mode": args.mode,
+            "fusion": args.fusion,
+            "batch_size": args.batch_size,
+            "learning_rate": args.lr,
+            "max_epochs": args.max_epochs,
+            "bag_loss": args.bag_loss,
+            "alpha_surv": args.alpha_surv,
+            "reg": args.reg,
+            "reg_type": args.reg_type,
+            "lambda_reg": args.lambda_reg,
+            "n_bottlenecks": args.n_bottlenecks,
+            "bs_micro": args.bs_micro,
+            "seed": args.seed
+        }
+        config.update(settings)
+        if args.wandb:
+            import wandb
+            wandb.init(
+                name=exp_code,
+                project=args.wandb_project,
+                entity=args.wandb_entity,
+                config=config
+            )
+        if args.neptune:
+            import neptune
+
+            with open('neptune_token.txt', 'r') as f: token = f.read()
+            run = neptune.init_run(
+                project=f"{args.neptune_workspace}/{args.neptune_project}",
+                name=exp_code,
+                api_token=token,
+            )
+            run["config"] = config
+
     # Create Results Directory
     if not os.path.isdir(args.results_dir):
         os.mkdir(args.results_dir)
@@ -229,7 +295,7 @@ def main(args):
     # Start 5-Fold CV Evaluation.
     run_folds = folds
     summary_all_folds = {}
-    for i in folds:
+    for i in tqdm(folds):
         start_t = timer()
         seed_torch(args.seed)
         args.results_pkl_path = os.path.join(
@@ -240,12 +306,29 @@ def main(args):
             run_folds = np.delete(run_folds, aim_index)
             continue
         # Gets the Train + Val Dataset Loader.
-        train_dataset, val_dataset = dataset.return_splits(from_id=False,
-                                                           csv_path='{}/splits_{}.csv'.format(args.split_dir, i))
+        if args.single_splits_file:
+            train_dataset, val_dataset, test_dataset = dataset.return_splits(
+                from_id=False,
+                csv_path='{}/{}.csv'.format(args.split_dir, args.splits_file_name),
+                max_samples=args.max_samples,
+                fold=i
+            )
+            args.test = True
+        else:
+            train_dataset, val_dataset = dataset.return_splits(
+                from_id=False,
+                csv_path='{}/{}_{}.csv'.format(args.split_dir, args.splits_file_name, i),
+                max_samples=args.max_samples
+            )
         
-        print('training: {}, validation: {}'.format(
-            len(train_dataset), len(val_dataset)))
-        datasets = (train_dataset, val_dataset)
+        if args.test:
+            print('training: {}, validation: {}, test: {}'.format(
+            len(train_dataset), len(val_dataset), len(test_dataset)))
+            datasets = (train_dataset, val_dataset, test_dataset)
+        else:
+            print('training: {}, validation: {}'.format(
+                len(train_dataset), len(val_dataset)))
+            datasets = (train_dataset, val_dataset)
 
         ### Specify the input dimension size if using genomic features.
         if 'omic' in args.mode or args.mode == 'cluster' or args.mode == 'graph' or args.mode == 'pyramid':
@@ -259,28 +342,87 @@ def main(args):
         
         # Run Train-Val on Survival Task.
         if args.task_type == 'survival':
-            summary_results, print_results = train(datasets, i, args) ### new
+            summary_results, print_results = train(datasets, i, args, neptune_run=run if args.neptune else None) ### new
 
         # Write Results for Each Split to PKL
         save_pkl(args.results_pkl_path, summary_results)
-        summary_all_folds[i] = print_results
+        summary_all_folds[i] = {
+            "val": {
+                "c_index": print_results["val"]["max_c_index"],
+                "pycox": print_results["val"]["pycox"],
+            },
+            "test": {
+                "c_index": print_results["test"]["c_index"],
+                "pycox": print_results["test"]["pycox"],
+            } if args.test else None
+        }
         end_t = timer()
         print('Fold %d Time: %f seconds' % (i, end_t - start_t))
+
+        # Log metrics for each fold
+        if args.wandb:
+            wandb.summary[f"fold_{i}"] = print_results
+        if args.neptune:
+            run[f"fold_{i}"] = print_results
 
     print('=============================== summary ===============================')
     result_cindex = []
     with open(os.path.join(args.results_dir, 'result_summary.csv'), 'w') as f:
         for i, k in enumerate(summary_all_folds):
-            c_index = summary_all_folds[k]['result'][0]
+            c_index = summary_all_folds[k]["val"]["c_index"] if not args.test else summary_all_folds[k]["test"]["c_index"]
             print("Fold {}, C-Index: {:.4f}".format(k, c_index))
             f.write("Fold {}, C-Index: {:.4f}\n".format(k, c_index))
             result_cindex.append(c_index)
     result_cindex = np.array(result_cindex)
+
     print("Avg C-Index of {} folds: {:.3f}, stdp: {:.3f}, stds: {:.3f}".format(
         len(summary_all_folds), result_cindex.mean(), result_cindex.std(), result_cindex.std(ddof=1)))
+    
     with open(os.path.join(args.results_dir, 'result_summary.csv'), 'a') as f:
         f.write("Avg C-Index of {} folds: {:.3f}, stdp: {:.3f}, stds: {:.3f}\n".format(
         len(summary_all_folds), result_cindex.mean(), result_cindex.std(), result_cindex.std(ddof=1)))
+
+    # Log average metrics across folds
+    if args.wandb or args.neptune:
+        final_results = {
+            "val": {
+                "c_index_avg": np.mean([summary_all_folds[x]["val"]["c_index"] for x in summary_all_folds]),
+                "c_index_std": np.std([summary_all_folds[x]["val"]["c_index"] for x in summary_all_folds]),
+                "c_index_std_ddof1": np.std([summary_all_folds[x]["val"]["c_index"] for x in summary_all_folds], ddof=1),
+                "pycox": {
+                    "c_index_avg": np.mean([summary_all_folds[x]["val"]["pycox"].get("c_index", 0) for x in summary_all_folds]),
+                    "c_index_std": np.std([summary_all_folds[x]["val"]["pycox"].get("c_index", 0) for x in summary_all_folds]),
+                    "ibs_avg": np.mean([summary_all_folds[x]["val"]["pycox"].get("ibs", 0) for x in summary_all_folds]),
+                    "ibs_std": np.std([summary_all_folds[x]["val"]["pycox"].get("ibs", 0) for x in summary_all_folds]),
+                    "inbll_avg": np.mean([summary_all_folds[x]["val"]["pycox"].get("inbll", 0) for x in summary_all_folds]),
+                    "inbll_std": np.std([summary_all_folds[x]["val"]["pycox"].get("inbll", 0) for x in summary_all_folds]),
+                    "cs_score_avg": np.mean([summary_all_folds[x]["val"]["pycox"].get("cs_score", 0) for x in summary_all_folds]),
+                    "cs_score_std": np.std([summary_all_folds[x]["val"]["pycox"].get("cs_score", 0) for x in summary_all_folds]),
+                }
+            },
+            "test": {
+                "c_index_avg": np.mean([summary_all_folds[x]["test"]["c_index"] for x in summary_all_folds]),
+                "c_index_std": np.std([summary_all_folds[x]["test"]["c_index"] for x in summary_all_folds]),
+                "c_index_std_ddof1": np.std([summary_all_folds[x]["test"]["c_index"] for x in summary_all_folds], ddof=1),
+                "pycox": {
+                    "c_index_avg": np.mean([summary_all_folds[x]["test"]["pycox"].get("c_index", 0) for x in summary_all_folds]),
+                    "c_index_std": np.std([summary_all_folds[x]["test"]["pycox"].get("c_index", 0) for x in summary_all_folds]),
+                    "ibs_avg": np.mean([summary_all_folds[x]["test"]["pycox"].get("ibs", 0) for x in summary_all_folds]),
+                    "ibs_std": np.std([summary_all_folds[x]["test"]["pycox"].get("ibs", 0) for x in summary_all_folds]),
+                    "inbll_avg": np.mean([summary_all_folds[x]["test"]["pycox"].get("inbll", 0) for x in summary_all_folds]),
+                    "inbll_std": np.std([summary_all_folds[x]["test"]["pycox"].get("inbll", 0) for x in summary_all_folds]),
+                    "cs_score_avg": np.mean([summary_all_folds[x]["test"]["pycox"].get("cs_score", 0) for x in summary_all_folds]),
+                    "cs_score_std": np.std([summary_all_folds[x]["test"]["pycox"].get("cs_score", 0) for x in summary_all_folds]),
+                }
+            } if args.test else None
+        }
+
+        if args.wandb:
+            wandb.summary.update(final_results)
+            wandb.finish()
+        if args.neptune:
+            run["summary"] = final_results
+            run.stop()
 
 if __name__ == "__main__":
     start = timer()
